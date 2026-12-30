@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SOPHIA</title>
+  <link rel="icon" type="image/png" href="/static/img/favicon.png?v={{ v }}">
+  <link rel="stylesheet" href="/static/css/app.css?v={{ v }}">
+</head>
+<body class="welcome">
+<main>
+  <img class="w-logo" src="/static/img/sophia_logo.png?v={{ v }}" alt="SOPHIA">
+  <h1>An AI-in-the-Loop Platform for Adaptive Transcriptomic Analysis Guided by Biomedical Knowledge</h1>
+  <p class="w-lead">SOPHIA tests curated biomedical knowledge (cell-type markers, pathways, GO processes, disease genes,
+    drug targets, transcription-factor regulons and ligand–receptor pairs) against the cell populations of an annotated
+    single-cell dataset. A language model proposes what to test, the researcher reviews every proposal, and each result
+    is ranked by its effect size against a competitive null.</p>
+  <hr class="w-rule">
+  <div class="w-steps">
+    <section class="w-step">
+      <div class="w-n">1</div>
+      <h2>Research question</h2>
+      <p>An .h5ad file is loaded, the study question is stated and the column holding the cell populations is chosen.
+        The assistant then proposes knowledge items relevant to the question.</p>
+    </section>
+    <section class="w-step">
+      <div class="w-n">2</div>
+      <h2>Prior knowledge</h2>
+      <p>The proposal is reviewed within the source hierarchies of KEGG, Reactome and the Gene Ontology: items are
+        removed, added by hand or found by a data-driven search. Each change is recorded.</p>
+    </section>
+    <section class="w-step">
+      <div class="w-n">3</div>
+      <h2>Results</h2>
+      <p>Each item is scored per population against the rest by AUROC, with an expression-matched null of 1,000 random
+        gene sets and Benjamini–Hochberg FDR within each category, the genes behind each result, a pre- and
+        post-review comparison and a discussion with PubMed references.</p>
+    </section>
+  </div>
+  <div class="w-go">
+    <a class="w-btn" href="/chat">Start analysis</a>
+    <a class="w-btn alt" href="/results">Open current results</a>
+  </div>
+</main>
+<footer>SOPHIA · AI-in-the-loop transcriptomic analysis guided by biomedical knowledge</footer>
+</body>
+</html>

@@ -1,0 +1,934 @@
+{% extends "base.html" %}
+{% from "_macros.html" import plotbox, table, jobbar, error %}
+{% block content %}
+<div x-data="dash()" x-init="init()">
+{% if page == "classic" %}
+  <nav class="secnav" x-cloak>
+    <a href="#sec-chat">Assistant</a>
+    <a href="#sec-data" @click="$refs.manual.open = true">1 Data</a><a href="#sec-plan" @click="$refs.manual.open = true">2 Plan</a>
+    <a href="#sec-suggest" @click="$refs.manual.open = true">3 Data suggests</a>
+    <a href="#sec-select" @click="$refs.manual.open = true">4 Select</a><a href="#sec-results" x-show="res">5 Results</a>
+    <a href="#sec-interpret" x-show="res && res.figure">6 Interpretation</a><a href="#sec-provenance">7 Provenance</a>
+  </nav>
+{% endif %}
+  {{ error() }}
+
+{% if page in ("chat", "classic") %}
+  <!-- 0. chat front door -->
+  <div id="sec-chat" class="card chat" {% if page == "chat" %}:class="'chat-tall'"{% else %}:class="res ? '' : 'chat-tall'"{% endif %}>
+    <div class="card-head"><div><h3>Research question</h3></div></div>
+    <div class="chat-log" x-ref="chatlog">
+      <div class="cmsg a" x-show="!st || !st.chat || !st.chat.length">
+        Load a dataset (.h5ad) or the example data, then describe the study question.
+        <div class="opts"><button class="btn sm" @click="say('Load example dataset')">Load example dataset</button>
+          <button class="btn sm" @click="$refs.chatfile.click()">Upload dataset (.h5ad)</button></div>
+      </div>
+      <template x-for="(m, k) in (st ? st.chat : [])" :key="k">
+        <div :class="'cmsg ' + (m.role === 'user' ? 'u' : 'a') + ' k-' + m.kind">
+          <div class="md" x-html="md(m.text)"></div>
+{% if page == "chat" %}
+          <!-- a plan waiting for review: on the chat page it is reviewed in Browse knowledge -->
+          <template x-if="m.kind === 'plan' && k === lastIdx('plan') && st.plan">
+            <div class="row" style="margin-top: 10px;">
+              <a class="btn primary" href="/browse" x-text="'Review ' + st.plan.items.length + ' proposed items'"></a>
+            </div>
+          </template>
+          <template x-if="m.kind === 'suggestions' && k === lastIdx('suggestions') && st.suggestions && st.suggestions.n_items">
+            <div class="row" style="margin-top: 10px;"><a class="btn primary" href="/browse">Open in knowledge base</a>
+              </div>
+          </template>
+{% else %}
+          <!-- a plan waiting for approval: only on the newest plan message -->
+          <template x-if="m.kind === 'plan' && k === lastIdx('plan') && st.plan">
+            <div class="stack" style="margin-top: 8px;">
+              <div class="table-wrap" style="max-height: 320px;">
+                <table class="t"><thead><tr><th><input type="checkbox" :checked="approve.length === st.plan.items.length" @change="approve = $event.target.checked ? st.plan.items.map(i => i.item_id) : []"></th>
+                  <th>category</th><th>term</th><th class="n">in data</th><th>why</th></tr></thead>
+                  <tbody><template x-for="i in st.plan.items" :key="i.item_id"><tr :class="i.usable ? '' : 'faint'">
+                    <td><input type="checkbox" :value="i.item_id" x-model="approve"></td><td class="small" x-text="catLabel(i.category)"></td>
+                    <td x-text="i.term"></td><td class="n" x-text="i.n_present + '/' + i.n_genes"></td><td class="small muted" x-text="i.reason"></td></tr></template></tbody></table>
+              </div>
+              <div class="row"><button class="btn primary" @click="approvePlan(true)" :disabled="!approve.length || !!job" x-text="'Approve ' + approve.length + ' and run'"></button>
+                <button class="btn" @click="discardPlan()">Discard</button></div>
+            </div>
+          </template>
+          <!-- data suggests: only on the newest suggestions message -->
+          <template x-if="m.kind === 'suggestions' && k === lastIdx('suggestions') && st.suggestions && st.suggestions.n_items">
+            <div class="stack" style="margin-top: 8px;">
+              <div class="table-wrap" style="max-height: 320px;">
+                <table class="t"><thead><tr><th></th><th>label</th><th>category</th><th>term</th><th class="n">AUROC</th><th class="n">FDR (search)</th></tr></thead>
+                  <tbody><template x-for="g in st.suggestions.groups" :key="g.label"><template x-for="r in g.items" :key="r.item_id + r.label"><tr>
+                    <td><input type="checkbox" :value="r.item_id" x-model="accept"></td><td x-text="r.label"></td><td class="small" x-text="r.category_label"></td>
+                    <td x-text="r.term"></td><td class="n" x-text="KG.fmt(r.auroc)"></td><td class="n" x-text="KG.fmt(r.fdr_search)"></td></tr></template></template></tbody></table>
+              </div>
+              <div class="row"><button class="btn primary" @click="approveSuggestions(true)" :disabled="!accept.length || !!job" x-text="'Add ' + new Set(accept).size + ' and run'"></button>
+                <button class="btn" @click="discardSuggestions()">Discard</button></div>
+            </div>
+          </template>
+{% endif %}
+          <div class="opts" x-show="!m.multi && m.role !== 'user' && m.options && m.options.length && k === st.chat.length - 1">
+            <template x-for="o in (m.options || [])"><button class="btn sm" @click="say(o)" :disabled="!!job" x-text="o"></button></template>
+          </div>
+          <div class="opts multi" x-show="m.multi && m.role !== 'user' && m.options && m.options.length && k === st.chat.length - 1">
+            <template x-for="o in (m.options || [])"><button type="button" class="btn sm opt-tog" :class="picked.includes(o) ? 'on' : ''"
+              :aria-pressed="picked.includes(o)" @click="picked = picked.includes(o) ? picked.filter(x => x !== o) : picked.concat([o])" :disabled="!!job">
+              <input type="checkbox" tabindex="-1" :checked="picked.includes(o)" style="pointer-events: none; margin: 0 4px 0 0;"><span x-text="o"></span></button></template>
+            <span style="width: 100%; display: flex; gap: 6px;">
+              <button type="button" class="btn sm" @click="picked = picked.length === (m.options || []).length ? [] : (m.options || []).slice()" :disabled="!!job"
+                x-text="picked.length && picked.length === (m.options || []).length ? 'Clear' : 'Select all'"></button>
+              <button type="button" class="btn sm primary" :disabled="!picked.length || !!job"
+                @click="const t = picked.length === (m.options || []).length ? 'All of them: ' + picked.join('; ') : picked.join('; '); picked = []; say(t)"
+                x-text="'Confirm selection' + (picked.length ? ' (' + picked.length + ')' : '')"></button></span>
+          </div>
+        </div>
+      </template>
+      <div class="cmsg a typing" x-show="job && chatBusy"><span x-text="job ? (job.message || 'thinking') : ''"></span>…</div>
+    </div>
+    <div class="chat-input">
+      <button class="btn" title="Upload an .h5ad file" @click="$refs.chatfile.click()" :disabled="!!job">Upload dataset (.h5ad)</button>
+      <input type="file" accept=".h5ad,.npz" x-ref="chatfile" style="display: none;" @change="attach($event)">
+      <textarea rows="2" x-model="chatText" placeholder="Message"
+        @keydown.enter="if (!$event.shiftKey) { $event.preventDefault(); say(chatText); }"></textarea>
+      <button class="btn primary" @click="say(chatText)" :disabled="!!job || !chatText.trim()">Send</button>
+    </div>
+  </div>
+
+{% endif %}
+{% if page == "classic" %}
+  <details x-ref="manual" class="manual" style="margin-top: 16px;">
+    <summary>Manual controls: dataset and knowledge files, label column, plan, data suggests, search and select by hand</summary>
+
+  <!-- 1. data + label -->
+  <div class="card stack">
+    <div id="sec-data" class="card-head"><div><h3>Dataset and label column</h3></div>
+      <span class="chip ok" x-show="st && st.loaded" x-text="st ? (st.n_cells + ' cells × ' + st.n_genes + ' genes') : ''"></span></div>
+    <div class="row">
+      <label class="field grow">Dataset path (.h5ad)<input type="text" x-model="dataPath"></label>
+      <label class="field">or upload<input type="file" accept=".h5ad,.npz" x-ref="file" @change="upload()"></label>
+      <label class="field grow">Knowledge folder<input type="text" x-model="kbPath"></label>
+      <button class="btn primary" @click="load()" :disabled="!!job">Load dataset</button>
+    </div>
+    {{ jobbar() }}
+    <div class="row" x-show="st && st.loaded" x-cloak>
+      <label class="field">Label column (cell types or clusters)
+        <select x-model="labelCol" @change="setLabel()">
+          <option value="" disabled>choose…</option>
+          <template x-for="c in (st ? st.label_columns : [])" :key="c.column"><option :value="c.column" x-text="c.column + ' (' + c.n_labels + ' labels)'" :selected="c.column === labelCol"></option></template>
+        </select></label>
+      <div class="grow small muted" x-show="st && st.labels.length">
+        <template x-for="l in (st ? st.labels : [])" :key="l.label"><span class="chip gray" style="margin: 2px;" x-text="l.label + ' · ' + l.n_cells"></span></template>
+      </div>
+    </div>
+    <details x-show="st && st.loaded" @toggle="$event.target.open && loadCoverage()">
+      <summary class="small muted">Knowledge inventory: items and coverage per library</summary>
+      <div class="stack" style="margin-top: 8px;">
+        {{ table('coverage', "['category_label','library','n_items','n_items_ge5','n_genes','n_genes_in_data','pct_data_genes_covered']", 360) }}
+        <button class="btn sm" style="width: fit-content;" x-show="covCsv" @click="KG.download(covCsv, 'kdash_library_coverage.csv', 'text/csv')">Coverage (CSV)</button>
+      </div>
+    </details>
+  </div>
+
+  <!-- 2a. assistant: plan + checkpoint -->
+  <div id="sec-plan" class="card stack" style="margin-top: 16px;" x-show="st && st.label_col" x-cloak>
+    <div class="card-head"><div><h3>Plan</h3></div>
+      </div>
+    <div class="row">
+      <label class="field grow">Research question
+        <input type="text" x-model="goal" @keydown.enter="propose()" placeholder="e.g. microglial activation and phagocytosis in Alzheimer's disease"></label>
+      <label class="field">Items per category<input type="number" min="1" max="10" x-model.number="perCat"></label>
+      <button class="btn primary" @click="propose()" :disabled="!!job">Propose plan</button>
+    </div>
+    <div class="row small">
+      <span class="muted">Categories:</span>
+      <template x-for="c in (st ? st.categories : [])" :key="c.key">
+        <label style="display: inline-flex; gap: 4px; align-items: center;"><input type="checkbox" :value="c.key" x-model="planCats"><span x-text="c.label"></span></label></template>
+    </div>
+    <template x-if="st && st.plan">
+      <div class="stack">
+        <div class="note info"><b>Checkpoint.</b> <span x-text="st.plan.items.length"></span> items proposed by the
+          <span x-text="st.plan.planner === 'heuristic' ? 'keyword planner' : (st.plan.planner === 'gemini' ? 'Gemini' : 'Claude') + ' (' + st.plan.model + ')'"></span>.
+          <ul style="margin: 6px 0 0 18px;"><template x-for="n in st.plan.notes"><li x-text="n"></li></template></ul></div>
+        <div class="table-wrap" style="max-height: 380px;">
+          <table class="t"><thead><tr><th><input type="checkbox" :checked="approve.length === st.plan.items.length" @change="approve = $event.target.checked ? st.plan.items.map(i => i.item_id) : []"></th>
+            <th>category</th><th>term</th><th class="n">in data</th><th>why</th></tr></thead>
+            <tbody><template x-for="i in st.plan.items" :key="i.item_id"><tr :class="i.usable ? '' : 'faint'">
+              <td><input type="checkbox" :value="i.item_id" x-model="approve"></td>
+              <td class="small" x-text="catLabel(i.category)"></td><td x-text="i.term"></td>
+              <td class="n" x-text="i.n_present + '/' + i.n_genes"></td><td class="small muted" x-text="i.reason"></td></tr></template></tbody></table>
+        </div>
+        <div class="row">
+          <button class="btn primary" @click="approvePlan(true)" :disabled="!approve.length || !!job" x-text="'Approve ' + approve.length + ' and run'"></button>
+          <button class="btn" @click="approvePlan(false)" :disabled="!approve.length || !!job">Add to my selection (don't run)</button>
+          <button class="btn" @click="discardPlan()">Discard plan</button>
+        </div>
+      </div>
+    </template>
+  </div>
+
+  <!-- 2c. data suggests -->
+  <div id="sec-suggest" class="card stack" style="margin-top: 16px;" x-show="st && st.label_col" x-cloak>
+    <div class="card-head"><div><h3>Data-driven suggestions</h3></div></div>
+    <div class="row">
+      <label class="field">Per label and category<input type="number" min="1" max="5" x-model.number="perLabel"></label>
+      <button class="btn primary" @click="discover()" :disabled="!!job">Data-driven search</button>
+    </div>
+    <template x-if="st && st.suggestions">
+      <div class="stack">
+        <div class="note info"><b>Checkpoint.</b>
+          <span x-text="st.suggestions.n_items"></span> items suggested out of
+          <span x-text="st.suggestions.info.n_screened_total"></span> screened
+          (<span x-text="st.suggestions.info.n_shortlist"></span> got the random gene sets).
+          AUROC ≥ 0.6, search-corrected FDR &lt; 0.05.</div>
+        <p class="small muted" x-show="!st.suggestions.n_items">Nothing passes.</p>
+        <template x-for="g in st.suggestions.groups" :key="g.label">
+          <details x-show="g.items.length" open>
+            <summary><b x-text="g.label"></b> <span class="small muted" x-text="'· ' + g.items.length + ' suggestions'"></span></summary>
+            <div class="table-wrap" style="margin-top: 6px;">
+              <table class="t"><thead><tr><th></th><th>category</th><th>term</th><th class="n">in data</th><th class="n">AUROC</th>
+                <th class="n">null z</th><th class="n">FDR (search)</th></tr></thead>
+                <tbody><template x-for="r in g.items" :key="r.item_id + r.label"><tr>
+                  <td><input type="checkbox" :value="r.item_id" x-model="accept"></td>
+                  <td class="small" x-text="r.category_label"></td><td x-text="r.term"></td>
+                  <td class="n" x-text="r.n_present + '/' + r.n_genes"></td><td class="n" x-text="KG.fmt(r.auroc)"></td>
+                  <td class="n" x-text="KG.fmt(r.z_null)"></td><td class="n" x-text="KG.fmt(r.fdr_search)"></td></tr></template></tbody></table>
+            </div>
+          </details>
+        </template>
+        <div class="row" x-show="st.suggestions.n_items">
+          <button class="btn primary" @click="approveSuggestions(true)" :disabled="!accept.length || !!job" x-text="'Add ' + new Set(accept).size + ' and run'"></button>
+          <button class="btn" @click="approveSuggestions(false)" :disabled="!accept.length || !!job">Add to my selection (don't run)</button>
+          <button class="btn" @click="discardSuggestions()">Discard</button>
+        </div>
+      </div>
+    </template>
+  </div>
+
+  <!-- 2. items -->
+  <div class="grid-side" style="margin-top: 16px; align-items: start;" x-show="st && st.label_col" x-cloak>
+    <div class="card stack">
+      <div id="sec-select" class="card-head"><div><h3>Manual selection</h3></div></div>
+      <div class="row">
+        <label class="field">Category<select x-model="cat"><option value="">all categories</option>
+          <template x-for="c in (st ? st.categories : [])" :key="c.key"><option :value="c.key" x-text="c.label"></option></template></select></label>
+        <label class="field grow">Search<input type="search" x-model="q" @keydown.enter="search()" placeholder="microglial, phagocytosis, synapse, alzheimer…"></label>
+        <button class="btn" @click="search()">Search</button>
+      </div>
+      <div class="table-wrap" style="max-height: 300px;" x-show="hits.length">
+        <table class="t"><thead><tr><th></th><th>term</th><th>category · library</th><th class="n">genes</th><th class="n">in data</th></tr></thead>
+          <tbody><template x-for="h in hits" :key="h.item_id"><tr :class="usable(h) ? '' : 'faint'">
+            <td><input type="checkbox" :checked="h.selected" :disabled="!usable(h)" @change="toggle(h, $event.target.checked)"></td>
+            <td x-text="h.term"></td><td class="small" x-text="catLabel(h.category) + ' · ' + h.library"></td><td class="n" x-text="h.n_genes"></td>
+            <td class="n"><span x-text="h.category === 'lr' ? (h.n_present ? 'all' : 'missing') : h.n_present"></span>
+              <span class="chip warn" x-show="!usable(h)" style="margin-left: 4px;" x-text="h.category === 'lr' ? 'gene missing' : '< ' + minPresent"></span></td></tr></template></tbody></table>
+      </div>
+      <details><summary class="small muted">Add a custom gene list</summary>
+        <div class="row" style="margin-top: 8px;">
+          <label class="field">Name<input type="text" x-model="customName"></label>
+          <label class="field grow">Genes (comma or space separated)<input type="text" x-model="customGenes"></label>
+          <button class="btn" @click="addCustom()">Add</button>
+        </div></details>
+    </div>
+    <div class="card soft stack">
+      <div class="card-head"><h3>Selected items</h3><span class="small muted" x-text="(st ? st.selection.length : 0) + ' items'"></span></div>
+      <template x-for="s in (st ? st.selection : [])" :key="s.item_id">
+        <div class="list-item"><span><span class="faint small" x-text="s.category_label + ' · ' + s.library"></span><br><span x-text="s.term"></span>
+          <span class="small muted" x-text="' (' + s.n_present + '/' + s.n_genes + ' genes)'"></span>
+          <span class="chip" x-show="s.origin !== 'user'" :class="s.origin === 'data suggests' ? 'warn' : 'gray'" x-text="s.origin"></span></span>
+          <button class="btn sm ghost" @click="toggle(s, false)">✕</button></div>
+      </template>
+      <div class="field">Comparison<div class="seg">
+        <button :class="mode === 'ovr' ? 'on' : ''" @click="mode = 'ovr'">each label vs rest</button>
+        <button :class="mode === 'ab' ? 'on' : ''" @click="mode = 'ab'">label A vs label B</button></div></div>
+      <div class="row" x-show="mode === 'ab'">
+        <label class="field grow">A<select x-model="ca"><template x-for="l in (st ? st.label_names : [])" :key="l"><option :value="l" x-text="l"></option></template></select></label>
+        <label class="field grow">B<select x-model="cb"><template x-for="l in (st ? st.label_names : [])" :key="l"><option :value="l" x-text="l"></option></template></select></label>
+      </div>
+      <details><summary class="small muted">Settings</summary>
+        <div class="row" style="margin-top: 8px;">
+          <label class="field">Minimum genes in the dataset per item<input type="number" min="1" max="100" x-model.number="minPresent"></label>
+          <label class="field">Ligand–receptor: min. % of cells expressing each side<input type="number" min="0" max="100" step="1" x-model.number="minPct"></label>
+        </div>
+      </details>
+      <div class="row">
+        <label class="field">Random gene sets<input type="number" min="0" max="5000" step="100" x-model.number="nNull"></label>
+        <button class="btn primary" @click="run()" :disabled="!!job || !(st && st.selection.length)">Run analysis</button>
+      </div>
+    </div>
+  </div>
+
+  </details>
+
+{% endif %}
+{% if page in ("results", "classic") %}
+{% if page == "results" %}
+  <div class="row" style="justify-content: space-between; margin-bottom: 4px;">
+    <div><h2 style="margin: 0;">Results</h2>
+      <p class="small muted" style="margin: 4px 0 0;" x-show="st && st.has_results" x-text="(st ? st.n_selection : 0) + ' items · ' + (st ? st.label_col : '')"></p></div>
+    <div class="row" style="gap: 8px;">
+      <button class="btn primary" x-show="st && st.has_results" @click="openValidation()" title="Pre-review vs post-review set">Before/after comparison</button>
+      <button class="btn" x-show="st && st.has_results" @click="openRobustness()" title="Shared signal and consistency across donors">Robustness checks</button>
+      <a class="btn" href="/browse">← Modify selection</a></div>
+  </div>
+
+  <!-- validation: before vs after the human in the loop -->
+  <div class="modal-back" x-show="val" x-cloak @click.self="val = null" @keydown.escape.window="val = null">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Validation">
+      <div class="modal-head">
+        <div><h3 style="margin: 0;">Pre- vs post-review comparison</h3>
+          <p class="small muted" style="margin: 4px 0 0;" x-show="val && val.goal" x-text="val ? 'Research question: ' + val.goal : ''"></p></div>
+        <button class="btn" @click="val = null" aria-label="Close">Close</button>
+      </div>
+      <template x-if="val && !val.available"><div class="note info" x-text="val.reason"></div></template>
+      <template x-if="val && val.available">
+        <div class="stack">
+          <div class="note info" x-text="val.summary"></div>
+          <div class="val-aligned stack">
+          <div class="val-grid val-heads">
+            <div class="val-head before">Pre-review</div>
+            <div class="val-head after">Post-review</div>
+          </div>
+          <div class="val-sec"><div class="val-sec-head"><b>Summary</b></div>
+            <div class="val-grid">
+              <template x-for="side in ['before', 'after']" :key="side">
+                <div class="val-cell" :class="side">
+                  <div class="val-tiles">
+                    <div class="tile"><b x-text="val[side].n_items"></b><span>items</span></div>
+                    <div class="tile"><b x-text="val[side].n_star_items"></b><span>with a star</span></div>
+                    <div class="tile"><b x-text="val[side].pct_star_items + '%'"></b><span>with a star</span></div>
+                    <div class="tile"><b x-text="val[side].mean_best_dev === null ? '–' : KG.fmt(val[side].mean_best_dev)"></b><span>strength</span></div>
+                    <div class="tile"><b x-text="val[side].n_lr_star + '/' + val[side].n_lr"></b><span>LR rows* / pairs</span></div>
+                  </div>
+                  <div class="small"><b>Starred items per label: </b>
+                    <span x-text="Object.keys(val[side].per_label).length ? Object.entries(val[side].per_label).map(([k, n]) => k + ' ' + n).join(' · ') : 'none'"></span></div>
+                  <div class="small"><b>Per category: </b>
+                    <span x-text="val[side].per_category.map(c => c.category + ' ' + c.n_star_items + '/' + c.n_items).join(' · ') || '–'"></span></div>
+                </div>
+              </template>
+            </div></div>
+          <div class="val-sec"><div class="val-sec-head"><b>AUROC</b></div>
+            <div class="val-grid">
+              <template x-for="side in ['before', 'after']" :key="side">
+                <div class="val-cell" :class="side">
+                  <div class="plot-card"><div class="plot" :id="side === 'before' ? 'valBefore' : 'valAfter'"></div></div>
+                </div>
+              </template>
+            </div></div>
+          <div class="val-sec"><div class="val-sec-head"><b>Contributing genes</b><div class="seg" role="group" aria-label="Rows">
+                <button type="button" :class="valView === 'star' ? 'on' : ''" @click="valView = 'star'">FDR &lt; 0.05</button>
+                <button type="button" :class="valView === 'all' ? 'on' : ''" @click="valView = 'all'">All</button></div></div>
+            <div class="val-grid">
+              <template x-for="side in ['before', 'after']" :key="side">
+                <div class="val-cell" :class="side">
+                  <div class="table-wrap val-table">
+                    <table class="t small">
+                      <thead><tr><th>Item</th><th>Label</th><th class="n">AUROC</th><th class="n">FDR</th><th>Genes that drive it</th></tr></thead>
+                      <tbody>
+                        <template x-for="r in val.tables[side].rows.filter(r => valView === 'all' || r.star)" :key="side + r.item_id + '|' + r.label">
+                          <tr :class="(side === 'before' && val.removed.some(e => e.item_id === r.item_id)) ? 'val-gone' : ((side === 'after' && val.added.some(e => e.item_id === r.item_id)) ? 'val-new' : '')">
+                            <td><span x-text="r.term"></span><div class="small faint" x-text="r.category + ' · ' + r.library"></div></td>
+                            <td x-text="r.label"></td><td class="n" x-text="KG.fmt(r.auroc) + (r.star ? ' *' : '')"></td>
+                            <td class="n" x-text="KG.fmt(r.fdr_null)"></td>
+                            <td><template x-for="g in splitDrivers(r.drivers)" :key="g.name"><span class="gene-chip" :class="g.v >= 0 ? 'up' : 'dn'"><b x-text="g.name"></b> <span x-text="g.txt"></span></span></template></td>
+                          </tr>
+                        </template>
+                      </tbody>
+                    </table>
+                  </div>
+                  <p class="small muted" style="margin: 0;" x-show="valView === 'star' && !val.tables[side].rows.filter(r => r.star).length">No starred row.</p>
+                </div>
+              </template>
+            </div></div>
+          <div class="val-sec"><div class="val-sec-head"><b>TF regulons</b></div>
+            <div class="val-grid">
+              <template x-for="side in ['before', 'after']" :key="side">
+                <div class="val-cell" :class="side">
+                  <div class="plot-card" x-show="val.tables[side].tf_figure"><div class="plot" :id="side === 'before' ? 'valTfBefore' : 'valTfAfter'"></div></div>
+                  <p class="small muted" x-show="!val.tables[side].tf_figure">No TF regulon on this side.</p>
+                </div>
+              </template>
+            </div></div>
+          <div class="val-sec"><div class="val-sec-head"><b>Ligand–receptor</b></div>
+            <div class="val-grid">
+              <template x-for="side in ['before', 'after']" :key="side">
+                <div class="val-cell" :class="side">
+                  <template x-if="val.tables[side].n_lr_rows">
+                    <div class="stack">
+                      <div class="plot-card"><div class="plot" :id="side === 'before' ? 'valLrBefore' : 'valLrAfter'"></div></div>
+                      <div class="table-wrap val-table" style="max-height: 260px;">
+                        <table class="t small">
+                          <thead><tr><th>Ligand → receptor</th><th>Sender → receiver</th><th class="n">score</th><th class="n">% L / % R</th><th class="n">FDR</th></tr></thead>
+                          <tbody>
+                            <template x-for="(r, j) in val.tables[side].lr_rows.filter(r => valView === 'all' || r.star || !val.tables[side].lr_rows.some(x => x.star)).slice(0, 300)" :key="side + 'lr' + j">
+                              <tr><td x-text="r.ligand + ' → ' + r.receptor"></td><td x-text="r.sender + ' → ' + r.receiver"></td>
+                                <td class="n" x-text="KG.fmt(r.score) + (r.star ? ' *' : '')"></td>
+                                <td class="n" x-text="Math.round(100 * r.pct_ligand) + ' / ' + Math.round(100 * r.pct_receptor)"></td>
+                                <td class="n" x-text="KG.fmt(r.fdr)"></td></tr>
+                            </template>
+                          </tbody>
+                        </table>
+                      </div>
+                      <p class="small muted" style="margin: 0;" x-show="!val.tables[side].lr_rows.some(x => x.star)">No starred row; sorted by score.</p>
+                    </div>
+                  </template>
+                  <p class="small muted" x-show="!val.tables[side].n_lr_rows">No ligand–receptor pair on this side.</p>
+                </div>
+              </template>
+            </div></div>
+          <div class="val-sec"><div class="val-sec-head"><b>Items</b></div>
+            <div class="val-grid">
+              <template x-for="side in ['before', 'after']" :key="side">
+                <div class="val-cell" :class="side">
+                  <div class="val-list">
+                    <template x-for="e in (side === 'before' ? val.removed.concat(val.kept) : val.added.concat(val.kept))" :key="side + e.item_id">
+                      <div class="val-row" :class="(side === 'before' && val.removed.includes(e)) ? 'gone' : ((side === 'after' && val.added.includes(e)) ? 'new' : '')">
+                        <span class="val-mark" x-text="(side === 'before' && val.removed.includes(e)) ? 'removed' : ((side === 'after' && val.added.includes(e)) ? 'added' : 'kept')"></span>
+                        <span class="grow"><span x-text="e.term"></span>
+                          <span class="small faint" x-text="' · ' + (e.who === 'assistant' ? 'proposed' : (e.who === 'data' ? 'data-driven' : 'manual'))"></span></span>
+                        <span class="small n" x-text="e.best ? (e.best.label + ' ' + (e.best.auroc === null ? 'score ' + KG.fmt(e.best.score) : KG.fmt(e.best.auroc)) + (e.best.star ? ' *' : '')) : 'not scored'"></span>
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </div></div>
+          </div>
+        </div>
+      </template>
+    </div>
+  </div>
+
+  <!-- robustness: shared signal and donors -->
+  <div class="modal-back" x-show="rob" x-cloak @click.self="rob = null" @keydown.escape.window="rob = null">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Robustness checks">
+      <div class="modal-head">
+        <div><h3 style="margin: 0;">Robustness of the findings</h3>
+          <p class="small muted" style="margin: 4px 0 0;">Do findings depend on genes shared with other items? Do they hold within the individual donors? The checks do not change the results table.</p></div>
+        <button class="btn" @click="rob = null" aria-label="Close">Close</button>
+      </div>
+      <template x-if="rob && rob.contrast"><div class="note info">The checks apply to the comparison of each label with the rest.</div></template>
+      <template x-if="rob && !rob.contrast">
+        <div class="stack">
+          <div class="row">
+            <label class="field grow">Donor column (optional)<select x-model="robDonor">
+              <option value="">(none: shared signal only)</option>
+              <template x-for="c in rob.donor_columns" :key="c"><option :value="c" x-text="c" :selected="c === robDonor"></option></template></select></label>
+            <button class="btn primary" @click="runRobustness()" :disabled="!!job">Run the checks</button>
+          </div>
+          <template x-if="!rob.available"><div class="note info">Not run yet for these results.</div></template>
+          <template x-if="rob.available">
+            <div class="stack">
+              <div class="val-tiles">
+                <div class="tile"><b x-text="rob.summary.n_findings"></b><span>findings</span></div>
+                <div class="tile"><b x-text="rob.summary.n_groups"></b><span>groups</span></div>
+                <div class="tile"><b x-text="rob.summary.n_persist + '/' + rob.summary.n_in_groups"></b><span>persist without shared genes</span></div>
+                <div class="tile"><b x-text="rob.summary.n_donor_ok === null ? '–' : rob.summary.n_donor_ok + '/' + rob.summary.n_findings"></b><span>consistent across donors</span></div>
+                <div class="tile"><b x-text="rob.summary.n_both === null ? '–' : rob.summary.n_both + '/' + rob.summary.n_findings"></b><span>pass both</span></div>
+              </div>
+              <div class="small muted" x-text="'Items linked when the Spearman correlation of their per-cell scores is ≥ ' + rob.params.rho_min + '; ' + rob.params.n_null + ' random gene sets per re-test' + (rob.params.donor_col ? '; donors from ' + rob.params.donor_col + ', at least ' + rob.params.min_cells + ' cells in the label and in the rest' : '') + '.'"></div>
+              <h4 style="margin: 8px 0 0;">Groups of items with findings</h4>
+              <div class="table-wrap"><table class="t small">
+                <thead><tr><th class="n">Group</th><th>Item</th><th class="n">Findings</th><th>Linked items (ρ)</th><th class="n">ρ with detected genes</th></tr></thead>
+                <tbody><template x-for="g in rob.groups" :key="g.item_id"><tr>
+                  <td class="n" x-text="g.group"></td><td x-text="g.term"></td><td class="n" x-text="g.n_findings"></td>
+                  <td class="small" x-text="g.linked_items || '–'"></td><td class="n" x-text="KG.fmt(g.rho_detected_genes)"></td></tr></template></tbody>
+              </table></div>
+              <h4 style="margin: 8px 0 0;">Findings re-tested without the shared genes</h4>
+              <div class="note info" x-show="!rob.retests.length">No item shares its group with another, so nothing was re-tested.</div>
+              <div class="table-wrap" x-show="rob.retests.length"><table class="t small">
+                <thead><tr><th>Item</th><th>Label</th><th class="n">AUROC</th><th class="n">Shared genes</th><th class="n">AUROC without</th><th class="n">FDR without</th><th>Persists</th></tr></thead>
+                <tbody><template x-for="r in rob.retests" :key="r.item_id + '|' + r.label"><tr>
+                  <td x-text="r.term"></td><td x-text="r.label"></td><td class="n" x-text="KG.fmt(r.auroc)"></td>
+                  <td class="n" :title="r.shared_genes" x-text="r.n_shared + '/' + r.n_genes"></td>
+                  <td class="n" x-text="KG.fmt(r.auroc_wo_shared)"></td><td class="n" x-text="KG.fmt(r.fdr_wo_shared)"></td>
+                  <td x-text="r.persists === null ? (r.note || '–') : (r.persists ? 'yes' : 'no')"></td></tr></template></tbody>
+              </table></div>
+              <template x-if="rob.donors.length">
+                <div class="stack">
+                  <h4 style="margin: 8px 0 0;">Findings within the individual donors</h4>
+                  <div class="table-wrap"><table class="t small">
+                    <thead><tr><th>Item</th><th>Label</th><th class="n">AUROC</th><th class="n">Donors same direction</th><th class="n">Median AUROC in donors</th><th class="n">Sign test p</th></tr></thead>
+                    <tbody><template x-for="r in rob.donors" :key="r.item_id + '|' + r.label"><tr>
+                      <td x-text="r.term"></td><td x-text="r.label"></td><td class="n" x-text="KG.fmt(r.auroc)"></td>
+                      <td class="n" x-text="r.n_same_direction + '/' + r.n_donors"></td><td class="n" x-text="KG.fmt(r.median_auroc_donors)"></td>
+                      <td class="n" x-text="KG.fmt(r.p_sign)"></td></tr></template></tbody>
+                  </table></div>
+                </div>
+              </template>
+            </div>
+          </template>
+        </div>
+      </template>
+    </div>
+  </div>
+  <div class="card stack" x-show="st && !st.has_results" x-cloak style="text-align: center; padding: 48px 24px;">
+    <h3 style="margin: 0;">Nothing scored yet</h3>
+    <div class="row" style="justify-content: center;"><a class="btn primary" href="/chat">Research question</a><a class="btn" href="/browse">Prior knowledge</a></div>
+  </div>
+{% endif %}
+  <!-- 3. results -->
+  <div id="sec-results" class="stack" style="margin-top: 16px;" x-show="res" x-cloak>
+    <template x-for="sk in (res ? res.skipped : [])" :key="sk.item_id"><div class="note warn" x-text="'Skipped ' + sk.item_id + ': ' + sk.reason + ' (' + sk.n_present + ' present)'"></div></template>
+    <div class="note info" x-show="res && !res.figure && res.has_lr">Only ligand–receptor pairs were selected, so there is no
+      summary matrix. Select gene sets or TF regulons as well (e.g. Cell markers → "brain human") to see the matrix, the dot plots and the violins.</div>
+    <div x-show="res && res.figure" class="stack">
+      {{ plotbox('matrix', 'summary_matrix') }}
+      <div class="row">
+        <button class="btn" @click="KG.download(res.csv, 'kdash_results.csv', 'text/csv')">Export results (CSV)</button></div>
+    <div class="card stack" x-show="st && st.embeddings && st.embeddings.length">
+      <div class="card-head"><div><h3>Cell embedding: UMAP projection</h3>
+        </div>
+        <label class="field">Embedding<select x-model="embKey" @change="loadEmbedding(); if (item) openItem(item.item.item_id)">
+          <template x-for="k in (st ? st.embeddings : [])" :key="k"><option :value="k" x-text="k"></option></template></select></label></div>
+      {{ plotbox('umap', 'cells_embedding') }}
+    </div>
+    <!-- the genes behind each result -->
+    <div id="sec-genes" class="card stack" x-show="res && res.figure" x-cloak>
+      <div class="card-head"><div><h3>Contributing genes</h3>
+        </div>
+        <div class="seg" role="group" aria-label="Rows">
+          <button type="button" :class="geneView === 'star' ? 'on' : ''" @click="geneView = 'star'" x-text="'FDR &lt; 0.05 (' + geneRows('star').length + ')'"></button>
+          <button type="button" :class="geneView === 'all' ? 'on' : ''" @click="geneView = 'all'">All</button></div></div>
+      <div class="table-wrap" style="max-height: 420px;">
+        <table class="t">
+          <thead><tr><th>Item</th><th>Label</th><th class="n">AUROC</th><th class="n">null FDR</th><th>Genes that drive it (shift)</th><th class="n">Genes in data</th></tr></thead>
+          <tbody>
+            <template x-for="r in geneRows(geneView)" :key="r.item_id + '|' + r.label">
+              <tr class="clickable" @click="openItem(r.item_id)" :class="item && item.item.item_id === r.item_id ? 'sel' : ''">
+                <td><span x-text="r.term"></span>
+                  <div class="small faint" x-text="r.category + ' · ' + r.library"></div></td>
+                <td x-text="r.label"></td>
+                <td class="n" x-text="KG.fmt(r.auroc) + (r.star ? ' *' : '')"></td>
+                <td class="n" x-text="KG.fmt(r.fdr_null)"></td>
+                <td><template x-for="g in splitDrivers(r.drivers)" :key="g.name">
+                  <span class="gene-chip" :class="g.v >= 0 ? 'up' : 'dn'" :title="g.name + ': ' + g.txt"><b x-text="g.name"></b> <span x-text="g.txt"></span></span></template>
+                  <span class="small faint" x-show="!r.drivers">–</span></td>
+                <td class="n" :title="r.genes" x-text="r.n_present + '/' + r.n_genes"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <!-- interpretation + feedback (stage 7) -->
+    <div id="sec-interpret" class="card stack" x-show="res && res.figure" x-cloak>
+      <div class="card-head"><div><h3>Model interpretation</h3></div></div>
+      <div class="row">
+        <button class="btn primary" @click="interpret()" :disabled="!!job" x-text="st && st.interpretation ? 'Regenerate' : 'Generate interpretation'"></button>
+        <button class="btn" @click="writeDiscussion()" :disabled="!!job" title="Discussion section with PubMed references"
+          x-text="st && st.discussion ? 'Redraft' : 'Draft discussion'"></button>
+      </div>
+      <!-- paper-style discussion with PubMed references -->
+      <template x-if="st && st.discussion">
+        <div class="disc stack" id="sec-discussion">
+          <div class="row" style="justify-content: space-between;">
+            <h3 style="margin: 0;" x-text="st.discussion.title || 'Discussion'"></h3>
+            <span class="row" style="gap: 6px;">
+              <button class="btn sm" @click="copyDiscussion()">Copy text</button>
+              <button class="btn sm" @click="downloadDiscussion()">Export discussion (.md)</button></span>
+          </div>
+          <div class="note warn" x-show="st.discussion.issues.length">
+            <b x-text="'Checks: ' + st.discussion.issues.length + ' problem(s)'"></b>
+            <ul style="margin: 6px 0 0 18px;"><template x-for="x in st.discussion.issues"><li x-text="x"></li></template></ul></div>
+          <div class="note info small" x-text="'Post-review set: ' + st.discussion.n_items + ' items scored, ' + st.discussion.n_star_items + ' with a star; ' + st.discussion.n_discussed + ' of ' + st.discussion.n_star_items + ' starred items are discussed · ' + st.discussion.paragraphs.length + ' paragraphs.'"></div>
+          <template x-for="(p, k) in st.discussion.paragraphs" :key="k"><p class="disc-p" x-html="citeHtml(p)"></p></template>
+          <h4 style="margin: 8px 0 0;">References</h4>
+          <ol class="disc-refs">
+            <template x-for="(r, k) in st.discussion.references" :key="r.pmid">
+              <li :id="'ref-' + (k + 1)"><span x-text="refAuthors(r) + ' (' + r.year + '). '"></span><b x-text="r.title"></b>
+                <i x-text="' ' + r.journal + '.'"></i>
+                <a :href="'https://pubmed.ncbi.nlm.nih.gov/' + r.pmid + '/'" target="_blank" rel="noopener" x-text="' PMID ' + r.pmid"></a>
+                <template x-if="r.doi"><span> · <a :href="'https://doi.org/' + r.doi" target="_blank" rel="noopener" x-text="'doi:' + r.doi"></a></span></template></li>
+            </template>
+          </ol>
+          <p class="small muted" style="margin: 0;" x-text="(st.discussion.writer === 'template' ? 'Template' : st.discussion.writer + (st.discussion.model ? ' · ' + st.discussion.model : '')) + ' · ' + st.discussion.n_papers_read + ' PubMed abstracts'"></p>
+          <details class="small"><summary x-text="'How the literature was found (' + st.discussion.queries.length + ' PubMed searches)'"></summary>
+            <table class="t small" style="margin-top: 6px;"><thead><tr><th>Finding</th><th>PubMed query</th><th class="n">found</th></tr></thead>
+              <tbody><template x-for="(q, j) in st.discussion.queries" :key="j"><tr><td x-text="q.finding"></td><td><code x-text="q.query"></code></td><td class="n" x-text="q.n_found"></td></tr></template></tbody></table>
+          </details>
+        </div>
+      </template>
+      <template x-if="st && st.interpretation">
+        <div class="stack">
+          <div class="note" :class="st.interpretation.issues.length ? 'warn' : 'info'">
+            <b x-text="'Checked against the table: ' + st.interpretation.n_claims + ' claims, ' + st.interpretation.issues.length + ' problem(s).'"></b>
+            <ul style="margin: 6px 0 0 18px;" x-show="st.interpretation.issues.length"><template x-for="x in st.interpretation.issues"><li x-text="x"></li></template></ul>
+          </div>
+          <p x-show="st.interpretation.overall" x-text="st.interpretation.overall"></p>
+          <p class="small" x-show="st.interpretation.agreement"><b>Plan vs data: </b><span x-text="st.interpretation.agreement"></span></p>
+          <template x-for="n in st.interpretation.labels" :key="n.label">
+            <div class="list-item" style="display: block;">
+              <div class="row" style="justify-content: space-between;"><b x-text="n.label"></b>
+                <span class="row" style="gap: 6px;">
+                  <button class="btn sm" @click="sendFeedback(n.label, 'agree')">Accept</button>
+                  <button class="btn sm" @click="sendFeedback(n.label, 'disagree')">Reject</button></span></div>
+              <p style="margin: 4px 0;" x-text="n.text"></p>
+              <div><template x-for="c in n.claims"><span class="chip" :class="c.ok ? (c.star ? 'ok' : 'gray') : 'warn'" style="margin: 2px;"
+                :title="c.problem || ''" x-text="c.term + ' · ' + KG.fmt(c.auroc) + (c.star ? ' *' : '') + (c.ok ? '' : ' ⚠')"></span></template></div>
+              <div class="row" style="margin-top: 6px;"><input type="text" class="grow" style="min-width: 200px;" :placeholder="'Comment on ' + n.label + ' (optional)'" x-model="fbText[n.label]">
+                <button class="btn sm" @click="sendFeedback(n.label, null)">Submit feedback</button></div>
+            </div>
+          </template>
+          <p class="small" x-show="st.interpretation.next_items.length"><b x-text="st.interpretation.next_items.length"></b> further item(s) proposed; see Prior knowledge.</p>
+          <div class="row">
+            <label class="field grow">Feedback
+              <input type="text" x-model="fbText['_all']" placeholder=""></label>
+            <button class="btn" @click="sendFeedback(null, null)">Submit feedback</button>
+          </div>
+          <div class="small muted" x-show="st.feedback.length"><b>Feedback:</b>
+            <ul style="margin: 4px 0 0 18px;"><template x-for="f in st.feedback"><li x-text="(f.label ? f.label + ': ' : '') + (f.verdict ? '(' + f.verdict + ') ' : '') + f.text"></li></template></ul></div>
+        </div>
+      </template>
+    </div>
+
+    </div>
+
+    <div class="stack" x-show="res && res.tf_figure" x-cloak>
+      {{ plotbox('tfplot', 'tf_regulon_heatmap') }}
+    </div>
+
+    <div class="card stack" x-show="item" x-cloak>
+      <div class="card-head"><div><h3 x-text="item ? item.item.term : ''"></h3>
+        <div class="small muted" x-text="item ? item.item.category_label + ' · ' + item.item.library : ''"></div></div>
+        <button class="btn" @click="KG.download(item.csv, 'kdash_dotplot.csv', 'text/csv')">Export expression table (CSV)</button></div>
+      <div class="small muted" x-show="item && item.missing.length" x-text="item ? ('Not in the dataset: ' + item.missing.slice(0, 30).join(', ') + (item.missing.length > 30 ? ' …' : '')) : ''"></div>
+      <div class="grid-2">{{ plotbox('dot', 'item_dotplot') }}{{ plotbox('violin', 'item_score_violin') }}</div>
+      <div x-show="item && item.umap">{{ plotbox('umapitem', 'item_score_embedding') }}</div>
+      <div class="small" x-show="item && item.stats && item.stats.length && item.stats[0].genes"><b>Genes of this set in the data: </b>
+        <span class="muted" x-text="item && item.stats && item.stats.length ? item.stats[0].genes : ''"></span></div>
+      {{ table('itemRows()', "['label','n_cells','mean_score','effect','auroc','p_wilcoxon','p_null','fdr_null','star','drivers']", 320) }}
+    </div>
+
+    <!-- ligand-receptor -->
+    <div class="card stack" x-show="lr" x-cloak>
+      <div class="card-head"><div><h3>Ligand–receptor pairs</h3>
+        <div class="small muted" x-text="lr ? (lr.n_star + ' of ' + lr.n_rows + ' sender–receiver combinations with FDR < 0.05') : ''"></div></div>
+        <button class="btn" @click="KG.download(lr.csv, 'kdash_ligand_receptor.csv', 'text/csv')">Export ligand–receptor table (CSV)</button></div>
+      <div class="row">
+        <div class="field grow">Senders<div class="checks"><template x-for="l in (st ? st.label_names : [])" :key="'s' + l">
+          <label><input type="checkbox" :value="l" x-model="snd" @change="loadLR()"> <span x-text="l"></span></label></template></div></div>
+        <div class="field grow">Receivers<div class="checks"><template x-for="l in (st ? st.label_names : [])" :key="'r' + l">
+          <label><input type="checkbox" :value="l" x-model="rcv" @change="loadLR()"> <span x-text="l"></span></label></template></div></div>
+      </div>
+      <div class="field">Colour<div class="seg">
+        <button :class="lrScale === 'raw' ? 'on' : ''" @click="lrScale = 'raw'; loadLR()">interaction score</button>
+        <button :class="lrScale === 'pair' ? 'on' : ''" @click="lrScale = 'pair'; loadLR()">scaled per pair</button></div></div>
+      {{ plotbox('lrplot', 'ligand_receptor_dotplot') }}
+      {{ table('lr ? lr.table : []', "['ligand','receptor','sender','receiver','score','pct_ligand','pct_receptor','p_perm','fdr','star','sources']", 360) }}
+    </div>
+  </div>
+  <!-- 5. provenance -->
+  <div id="sec-provenance" class="card stack" style="margin-top: 24px;" x-show="st && st.loaded" x-cloak>
+    <div class="card-head"><div><h3>Export and provenance</h3></div>
+      <span class="chip gray" x-text="(st ? st.n_log : 0) + ' logged steps'"></span></div>
+    <div class="row">
+      <a class="btn primary" href="/api/export/bundle" download>Export full report (.zip)</a>
+      <a class="btn" href="/api/session/export" download>Export session record (JSON)</a>
+      <span class="grow"></span>
+      <label class="field">Re-run a saved session<input type="file" accept=".json" x-ref="sessfile"></label>
+      <button class="btn" @click="replay()" :disabled="!!job">Replay session</button>
+    </div>
+    <template x-if="st && st.replay_report">
+      <div class="note" :class="st.replay_report.identical ? 'info' : 'warn'">
+        <b x-text="!st.replay_report.runs.length ? 'Re-run done: no analysis run in this session.' : (st.replay_report.identical ? 'Re-run done: identical results.' : 'Re-run done, with differences.')"></b>
+        <span x-text="st.replay_report.steps + ' steps repeated; ' + st.replay_report.runs.length + ' analysis run(s), ' +
+          st.replay_report.runs.filter(r => r.identical).length + ' identical'"></span><span x-show="st.replay_report.final_table_identical !== undefined"
+          x-text="'; final table ' + (st.replay_report.final_table_identical ? 'identical' : 'different') + '.'"></span>
+        <ul style="margin: 6px 0 0 18px;"><template x-for="x in st.replay_report.problems.concat(st.replay_report.notes)"><li x-text="x"></li></template></ul>
+      </div>
+    </template>
+    <details @toggle="if ($event.target.open) loadLog()"><summary class="small">Session log</summary>
+      <div class="table-wrap" style="max-height: 360px; margin-top: 6px;">
+        <table class="t"><thead><tr><th class="n">#</th><th>time (UTC)</th><th>actor</th><th>action</th><th>status</th><th>details</th></tr></thead>
+          <tbody><template x-for="r in log" :key="r.step"><tr>
+            <td class="n" x-text="r.step"></td><td class="small" x-text="r.timestamp.slice(11, 19)"></td>
+            <td><span class="chip" :class="r.actor === 'agent' ? 'warn' : (r.actor === 'replay' ? 'gray' : 'ok')" x-text="r.actor"></span></td>
+            <td x-text="r.action"></td><td x-text="r.status"></td>
+            <td class="small muted" x-text="logDetail(r)"></td></tr></template></tbody></table>
+      </div>
+    </details>
+  </div>
+
+{% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const PAGE = "{{ page }}";
+function dash() {
+  return {
+    err: null, job: null, geneView: "star", val: null, valView: "star", rob: null, robDonor: "", picked: [], st: null, dataPath: "", kbPath: "", labelCol: "", q: "", cat: "", hits: [], customName: "my genes",
+    coverage: [], covCsv: "", mode: "ovr", ca: "", cb: "", lr: null, snd: [], rcv: [], lrScale: "raw", minPresent: 5, minPct: 10,
+    customGenes: "", nNull: 1000, res: null, item: null, goal: "", perCat: 3, planCats: [], approve: [], perLabel: 1, accept: [], fbText: {}, log: [], embKey: "", emb: null, chatText: "", chatBusy: false,
+    async init() {
+      this.st = await Alpine.store("kg").refresh();
+      if (this.st) { this.planCats = this.st.categories.map(c => c.key).filter(k => k !== "lr");
+        if (this.st.plan) { this.goal = this.st.plan.goal; this.approve = this.st.plan.items.filter(i => i.usable).map(i => i.item_id); } }
+      this.scrollChat();
+      if (this.st) { this.dataPath = this.st.data_path || this.st.defaults.data_path; this.kbPath = this.st.kb_path || this.st.defaults.kb_path;
+        this.labelCol = this.st.label_col || ""; if (this.st.has_results && PAGE !== "chat") this.loadResults();
+        if (PAGE === "results" && this.st.chat_results_due)       // let the chat comment on the new results, in the background
+          fetch("/api/chat/results", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {}); }
+    },
+    async refresh() {
+      this.st = await Alpine.store("kg").refresh(); this.labelCol = this.st.label_col || "";
+      const pk = this.st.plan ? this.st.plan.items.map(i => i.item_id).join("|") : "";
+      if (pk !== this._planKey) { this._planKey = pk; this.approve = this.st.plan ? this.st.plan.items.filter(i => i.usable).map(i => i.item_id) : []; }
+      const L = this.st.label_names || []; if (!L.includes(this.ca)) this.ca = L[0] || ""; if (!L.includes(this.cb)) this.cb = L[1] || "";
+    },
+    usable(h) { return h.category === "lr" ? h.n_present > 0 : h.n_present >= this.minPresent; },
+    async loadLR() {
+      try {
+        const r = await KG.api("/api/lr?" + new URLSearchParams({ senders: this.snd.join("|"), receivers: this.rcv.join("|"), scale: this.lrScale }));
+        this.lr = r.lr ? r : null;
+        if (this.lr) this.$nextTick(() => KG.plot("lrplot", this.lr.figure));
+      } catch (e) { this.err = e.message; }
+    },
+    catLabel(k) { const c = (this.st ? this.st.categories : []).find(x => x.key === k); return c ? c.label : k; },
+    async loadCoverage() {
+      if (this.coverage.length) return;
+      try { const r = await KG.api("/api/knowledge/coverage"); this.coverage = r.table; this.covCsv = r.csv; } catch (e) { this.err = e.message; }
+    },
+    async upload() {
+      const f = this.$refs.file.files[0]; if (!f) return;
+      const fd = new FormData(); fd.append("file", f);
+      try { this.dataPath = (await KG.api("/api/upload", { method: "POST", body: fd })).path; } catch (e) { this.err = e.message; }
+    },
+    async load() {
+      this.err = null; this.res = null; this.item = null;
+      try { await KG.runJob("/api/load", { data_path: this.dataPath, kb_path: this.kbPath }, this); await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async setLabel() {
+      this.err = null; this.res = null; this.item = null;
+      try { await KG.api("/api/label", { method: "POST", body: { column: this.labelCol } }); await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async search() {
+      try { this.hits = (await KG.api("/api/items/search?" + new URLSearchParams({ q: this.q, category: this.cat }))).results; } catch (e) { this.err = e.message; }
+    },
+    async toggle(h, on) {
+      try { await KG.api("/api/selection", { method: "POST", body: on ? { add: [h.item_id] } : { remove: [h.item_id] } });
+            h.selected = on; await this.refresh(); this.hits.forEach(x => { if (x.item_id === h.item_id) x.selected = on; }); }
+      catch (e) { this.err = e.message; }
+    },
+    async addCustom() {
+      try { await KG.api("/api/custom", { method: "POST", body: { name: this.customName, genes: this.customGenes } }); await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async propose() {
+      this.err = null;
+      if (!this.goal.trim()) { this.err = "Enter a study question first."; return; }
+      try { await KG.runJob("/api/agent/plan", { goal: this.goal, categories: this.planCats, per_category: this.perCat, min_present: this.minPresent }, this);
+            await this.refresh(); this.approve = (this.st.plan ? this.st.plan.items : []).filter(i => i.usable).map(i => i.item_id); }
+      catch (e) { this.err = e.message; }
+    },
+    async approvePlan(andRun) {
+      this.err = null;
+      try { await KG.api("/api/agent/approve", { method: "POST", body: { item_ids: this.approve, replace: andRun } });
+            this.approve = []; await this.refresh(); if (andRun) { await this.run(); await this.chatResults(); } }
+      catch (e) { this.err = e.message; }
+    },
+    async chatResults() {
+      if (!this.st || !this.st.chat || !this.st.chat.length || !this.st.has_results) return;
+      this.chatBusy = true;
+      try { await KG.runJob("/api/chat/results", {}, this); } catch (e) { this.err = e.message; }
+      finally { this.chatBusy = false; }
+      await this.refresh(); this.scrollChat();
+    },
+    async discardPlan() {
+      try { await KG.api("/api/agent/discard", { method: "POST", body: {} }); this.approve = []; await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async discover() {
+      this.err = null;
+      try { await KG.runJob("/api/agent/discover", { categories: this.planCats.filter(k => k !== "lr"), per_label: this.perLabel,
+                                                      min_present: this.minPresent, n_null: this.nNull || 1000 }, this);
+            this.accept = []; await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async approveSuggestions(andRun) {
+      this.err = null;
+      try { await KG.api("/api/agent/suggestions/approve", { method: "POST", body: { item_ids: [...new Set(this.accept)] } });
+            this.accept = []; await this.refresh(); if (andRun) { await this.run(); await this.chatResults(); } }
+      catch (e) { this.err = e.message; }
+    },
+    async discardSuggestions() {
+      try { await KG.api("/api/agent/suggestions/discard", { method: "POST", body: {} }); this.accept = []; await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async writeDiscussion() {
+      this.err = null;
+      try { await KG.runJob("/api/agent/discussion", {}, this); await this.refresh();
+            this.$nextTick(() => { const el = document.getElementById("sec-discussion"); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }); }
+      catch (e) { this.err = e.message; }
+    },
+    citeHtml(p) {
+      const esc = String(p || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return esc.replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (m, g) => "[" + g.split(/\s*,\s*/).map(n =>
+        '<a class="cite" href="#ref-' + n + '">' + n + "</a>").join(", ") + "]");
+    },
+    refAuthors(r) {
+      const a = r.authors || [];
+      return a.length ? a[0] + (a.length > 2 ? " et al." : (a.length === 2 ? " & " + a[1] : "")) : "Anonymous";
+    },
+    async copyDiscussion() {
+      try { const r = await KG.api("/api/discussion.md"); await navigator.clipboard.writeText(r.markdown); }
+      catch (e) { this.err = "Could not copy: " + e.message; }
+    },
+    async downloadDiscussion() {
+      try { const r = await KG.api("/api/discussion.md"); KG.download(r.markdown, "kdash_discussion.md", "text/markdown"); }
+      catch (e) { this.err = e.message; }
+    },
+    async interpret() {
+      this.err = null;
+      try { await KG.runJob("/api/agent/interpret", {}, this); await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async sendFeedback(label, verdict) {
+      this.err = null;
+      const key = label || "_all";
+      const text = (this.fbText[key] || "").trim();
+      if (!text && !verdict) { this.err = "Write a comment first."; return; }
+      try { await KG.api("/api/agent/feedback", { method: "POST", body: { label, verdict, text } });
+            this.fbText[key] = ""; await this.refresh(); }
+      catch (e) { this.err = e.message; }
+    },
+    async replay() {
+      this.err = null;
+      const f = this.$refs.sessfile.files[0];
+      if (!f) { this.err = "Choose a saved session file first."; return; }
+      const fd = new FormData(); fd.append("file", f);
+      try {
+        const r = await fetch("/api/session/replay", { method: "POST", body: fd });
+        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+        this.job = { status: "running", progress: 0, message: "re-running" };
+        try { await KG.waitJob(j.job, x => { this.job = x; }); } finally { setTimeout(() => { this.job = null; }, 300); }
+        await this.refresh(); if (this.st.has_results) await this.loadResults(); await this.loadLog();
+      } catch (e) { this.err = e.message; }
+    },
+    async loadLog() { try { this.log = (await KG.api("/api/log")).log.slice().reverse(); } catch (e) { this.err = e.message; } },
+    logDetail(r) {
+      if (r.status !== "ok") return r.error || "";
+      const p = r.params || {}, s = r.summary || {};
+      if (r.action === "plan") return (p.goal || "") + " → " + (s.n_items || 0) + " items (" + s.planner + ")";
+      if (r.action === "run") return "fingerprint " + (s.fingerprint || "");
+      if (r.action === "feedback") return (p.label ? p.label + ": " : "") + (p.verdict ? "(" + p.verdict + ") " : "") + (p.text || "");
+      if (r.action === "approve_plan" || r.action === "approve_suggestions") return (s.approved || []).length + " approved, " + (s.rejected || []).length + " rejected";
+      if (r.action === "select" || r.action === "deselect") return (p.item_ids || []).join(", ").slice(0, 120);
+      if (r.action === "load") return (p.data_path || "") + " · content " + (s.content_sha || "");
+      if (r.action === "set_label") return p.column || "";
+      if (r.action === "interpret") return s.interpreter + " · " + s.n_claims + " claims, " + (s.issues || []).length + " problems";
+      if (r.action === "discover") return (s.n_suggested || 0) + " suggested of " + (s.n_screened_total || 0);
+      return "";
+    },
+    async run() {
+      this.err = null;
+      if (this.mode === "ab" && (!this.ca || !this.cb || this.ca === this.cb)) { this.err = "Choose two different labels A and B."; return; }
+      try { await KG.runJob("/api/run", { n_null: this.nNull, contrast: this.mode === "ab" ? [this.ca, this.cb] : null,
+                                         min_present: this.minPresent, min_pct: this.minPct / 100 }, this);
+            await this.refresh(); await this.loadResults(); }
+      catch (e) { this.err = e.message; }
+    },
+    lastIdx(kind) { const c = (this.st && this.st.chat) || []; for (let i = c.length - 1; i >= 0; i--) if (c[i].kind === kind) return i; return -1; },
+    md(t) {   // minimal, safe: escape, then **bold**, *italic*, line breaks
+      const e = String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return e.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>").replace(/\n/g, "<br>");
+    },
+    scrollChat() { this.$nextTick(() => { const el = this.$refs.chatlog; if (el) el.scrollTop = el.scrollHeight; }); },
+    async say(text) {
+      text = (text || "").trim(); if (!text || this.job) return;
+      this.err = null; this.chatText = "";
+      if (this.st) this.st.chat = (this.st.chat || []).concat([{ role: "user", text: text, kind: "text" }]);   // show at once
+      this.scrollChat(); this.chatBusy = true;
+      try { await KG.runJob("/api/chat", { text }, this); }
+      catch (e) { this.err = e.message; }
+      finally { this.chatBusy = false; }
+      const hadResults = !!(this.st && this.st.has_results);
+      await this.refresh(); this.scrollChat();
+      if (PAGE !== "chat" && this.st.has_results && (!this.res || !hadResults)) await this.loadResults();
+    },
+    async attach(ev) {
+      const f = ev.target.files[0]; if (!f) return;
+      this.err = null; this.chatBusy = true;
+      try {
+        const fd = new FormData(); fd.append("file", f);
+        const r = await fetch("/api/upload", { method: "POST", body: fd });
+        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+        await KG.runJob("/api/load", { data_path: j.path }, this);
+        await KG.api("/api/chat/note", { method: "POST", body: { text: "Loaded " + f.name + ".", kind: "note" } });
+      } catch (e) { this.err = e.message; this.chatBusy = false; ev.target.value = ""; return; }
+      ev.target.value = ""; this.chatBusy = false;
+      await this.refresh(); this.chatBusy = true;
+      try { await KG.runJob("/api/chat", { text: "(The user attached the dataset " + f.name + ". Continue the conversation.)", hidden: true }, this); }
+      catch (e) { this.err = e.message; } finally { this.chatBusy = false; }
+      await this.refresh(); this.scrollChat();
+    },
+    async loadEmbedding() {
+      if (!this.st || !this.st.embeddings || !this.st.embeddings.length) return;
+      if (!this.embKey) this.embKey = this.st.embeddings[0];
+      try { this.emb = await KG.api("/api/embedding?" + new URLSearchParams({ key: this.embKey }));
+            this.$nextTick(() => KG.plot("umap", this.emb.figure)); } catch (e) { this.err = e.message; }
+    },
+    async loadResults() {
+      try {
+        this.res = await KG.api("/api/results");
+        this.loadEmbedding();
+        this.lr = null; this.item = null;
+        if (this.res.has_lr) this.loadLR();
+        if (!this.res.figure) return;
+        this.$nextTick(() => {
+          if (this.res.tf_figure) KG.plot("tfplot", this.res.tf_figure);
+          KG.plot("matrix", this.res.figure);
+          const el = document.getElementById("matrix");
+          el.removeAllListeners && el.removeAllListeners("plotly_click");
+          el.on("plotly_click", ev => { const p = ev.points[0]; if (p && p.customdata && p.customdata[0]) this.openItem(p.customdata[0]); });
+          if (this.res.figure.item_ids.length) this.openItem(this.res.figure.item_ids[0]);
+        });
+      } catch (e) { this.err = e.message; }
+    },
+    async openItem(iid) {
+      try {
+        this.item = await KG.api("/api/item?" + new URLSearchParams({ item_id: iid, emb: this.embKey || "" }));
+        this.$nextTick(() => { KG.plot("dot", this.item.dotplot); KG.plot("violin", this.item.violin);
+                               if (this.item.umap) KG.plot("umapitem", this.item.umap); });
+      } catch (e) { this.err = e.message; }
+    },
+    itemRows() { return this.item ? this.item.stats : []; },
+    async openRobustness() {
+      this.err = null;
+      try { this.rob = await KG.api("/api/robustness");
+            if (!this.robDonor) this.robDonor = (this.rob.available && this.rob.params.donor_col) || (this.rob.donor_columns[0] || ""); }
+      catch (e) { this.err = e.message; }
+    },
+    async runRobustness() {
+      this.err = null;
+      try { await KG.runJob("/api/robustness/run", { donor_col: this.robDonor || null }, this);
+            this.rob = await KG.api("/api/robustness"); }
+      catch (e) { this.err = e.message; }
+    },
+    async openValidation() {
+      try {
+        this.val = await KG.api("/api/validation");
+        if (this.val.available) this.$nextTick(() => setTimeout(() => {
+          if (this.val.before_figure) KG.plot("valBefore", this.val.before_figure);
+          if (this.val.after_figure) KG.plot("valAfter", this.val.after_figure);
+          if (this.val.tables.before.tf_figure) KG.plot("valTfBefore", this.val.tables.before.tf_figure);
+          if (this.val.tables.after.tf_figure) KG.plot("valTfAfter", this.val.tables.after.tf_figure);
+          if (this.val.tables.before.lr_figure) KG.plot("valLrBefore", this.val.tables.before.lr_figure);
+          if (this.val.tables.after.lr_figure) KG.plot("valLrAfter", this.val.tables.after.lr_figure);
+        }, 50));
+      } catch (e) { this.err = e.message; }
+    },
+    geneRows(view) {
+      if (!this.res || !this.res.table || !this.res.table.length) return [];
+      const rows = this.res.table.filter(r => view !== 'star' || r.star);
+      return [...rows].sort((a, b) => (b.star - a.star) || (Math.abs(b.auroc - 0.5) - Math.abs(a.auroc - 0.5))).slice(0, 500);
+    },
+    splitDrivers(txt) {
+      return String(txt || '').split(' · ').filter(x => x).map(x => { const i = x.lastIndexOf(' ');
+        const name = x.slice(0, i), t = x.slice(i + 1); return { name, txt: t, v: parseFloat(t) }; });
+    },
+  };
+}
+</script>
+{% endblock %}

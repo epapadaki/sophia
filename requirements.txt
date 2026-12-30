@@ -1,0 +1,13 @@
+# core
+numpy>=1.24
+pandas>=2.0,<3.1          # pandas 3.1.2 is blocked by Application Control on some Windows machines; 3.0.3 works
+scipy>=1.10
+h5py>=3.8                 # reads .h5ad without anndata (anndata/scanpy need numcodecs, blocked on some machines)
+# web UI (Starlette + Jinja2; Alpine.js and Plotly.js are bundled in web/frontend/static)
+starlette>=0.37
+uvicorn>=0.29
+jinja2>=3.1
+python-multipart>=0.0.9
+# tests
+pytest>=8
+# later stages: pydantic (agent plan), anthropic (agent; key from ANTHROPIC_API_KEY)

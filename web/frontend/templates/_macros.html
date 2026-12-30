@@ -1,0 +1,39 @@
+{# Reusable pieces. All of them live inside an Alpine component (x-data). #}
+{% macro plotbox(id, filename) -%}
+<div class="plot-card">
+  <div class="plot-tools">
+    <button class="btn sm" @click="KG.exportPlot('{{ id }}','png','{{ filename }}')" title="Download PNG (2x)">PNG</button>
+    <button class="btn sm" @click="KG.exportPlot('{{ id }}','svg','{{ filename }}')" title="Download SVG">SVG</button>
+  </div>
+  <div class="plot" id="{{ id }}"></div>
+</div>
+{%- endmacro %}
+
+{% macro table(rows, cols, maxh=None, click=None, selected=None) -%}
+<div class="table-wrap" {% if maxh %}style="max-height: {{ maxh }}px"{% endif %}>
+  <table class="t">
+    <thead><tr><template x-for="c in {{ cols }}" :key="c"><th x-text="c"></th></template></tr></thead>
+    <tbody>
+      <template x-for="(r, i) in {{ rows }}" :key="i">
+        <tr {% if click %}class="click" @click="{{ click }}"{% endif %} {% if selected %}:class="{{ selected }} ? 'sel' : ''"{% endif %}>
+          <template x-for="c in {{ cols }}" :key="c">
+            <td x-text="KG.clip(KG.fmt(r[c]))" :title="String(KG.fmt(r[c])).length > 120 ? KG.fmt(r[c]) : null" :class="typeof r[c] === 'number' ? 'n' : ''"></td>
+          </template>
+        </tr>
+      </template>
+    </tbody>
+  </table>
+</div>
+{%- endmacro %}
+
+{% macro jobbar(var='job') -%}
+<div class="job" x-show="{{ var }}" x-cloak>
+  <span class="spinner"></span>
+  <span x-text="{{ var }} && {{ var }}.message"></span>
+  <div class="progress grow"><div :style="'width:' + Math.round(({{ var }} ? {{ var }}.progress : 0) * 100) + '%'"></div></div>
+</div>
+{%- endmacro %}
+
+{% macro error(var='err') -%}
+<div class="note bad" x-show="{{ var }}" x-cloak x-text="{{ var }}"></div>
+{%- endmacro %}

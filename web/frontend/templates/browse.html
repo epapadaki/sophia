@@ -1,0 +1,268 @@
+{% extends "base.html" %}
+{% from "_macros.html" import jobbar, error %}
+{% block content %}
+<div x-data="browse()" x-init="init()" class="bw">
+  {{ error() }}
+
+  <div class="card stack" x-show="ready && !st.label_col" x-cloak style="text-align: center; padding: 48px 24px;">
+    <h3 style="margin: 0;">No dataset yet</h3>
+    <div class="row" style="justify-content: center;"><a class="btn primary" href="/chat">Research question</a></div>
+  </div>
+
+  <div x-show="ready && st.label_col" x-cloak>
+    <div class="bw-head">
+      <div>
+        <h2 style="margin: 0;">Prior knowledge</h2>
+        <p class="small muted" style="margin: 4px 0 0;" x-show="goal" x-text="'Research question: ' + goal"></p>
+      </div>
+      <div class="bw-tools">
+        <label class="bw-search"><span class="sr">Search</span>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input type="search" x-model="q" :placeholder="'Search in ' + (cur ? cur.name : '')"></label>
+        <button class="btn" @click="discover()" :disabled="!!job" title="Screen every gene set and TF regulon in every label">Data-driven search</button>
+        <label class="bw-check"><input type="checkbox" x-model="only"> Detected genes only</label>
+        <div class="seg" role="group" aria-label="Show">
+          <button type="button" :aria-pressed="view === 'all'" @click="view = 'all'">All</button>
+          <button type="button" :aria-pressed="view === 'ai'" @click="view = 'ai'" x-show="plan.length">Model-proposed</button>
+          <button type="button" :aria-pressed="view === 'data'" @click="view = 'data'" x-show="sugg.length">Data-driven</button>
+          <button type="button" :aria-pressed="view === 'sel'" @click="view = 'sel'">Selected</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="note info bw-banner" x-show="job" x-cloak>
+      <b>Looking at the data…</b> <span x-text="job ? (job.message || '') : ''"></span>
+      <span class="bw-prog"><span :style="'width:' + Math.round(100 * ((job && job.progress) || 0)) + '%'"></span></span>
+    </div>
+    <div class="note info bw-banner" x-show="!job && discovered" x-cloak>
+      <template x-if="sugg.length"><span><b x-text="'Data-driven search: ' + sugg.length + ' items'"></b> (filter: Data-driven).</span></template>
+      <template x-if="!sugg.length"><span><b>Data-driven search: no item passes</b> the correction for the size of the search.</span></template>
+    </div>
+    <div class="bw-grid">
+      <!-- kinds -->
+      <nav class="bw-kinds" aria-label="Kinds of knowledge">
+        <template x-for="c in tree" :key="c.id">
+          <button type="button" class="bw-kind" :class="c.id === cat ? 'on' : ''" :style="c.id === cat ? 'border-color:' + c.color : ''" @click="cat = c.id; q = ''">
+            <span class="bw-kind-top">
+              <span class="bw-kind-name"><span class="dot" :style="'background:' + c.color"></span><span x-text="c.name"></span></span>
+              <span class="bw-badges">
+                <span class="tag-ai" x-show="c.nAi" x-text="c.nAi + ' prop.'"></span>
+                <span class="tag-data" x-show="c.nData" x-text="c.nData + ' data'"></span>
+                <span class="tag-sel" x-show="nSelIn(c)" x-text="nSelIn(c) + ' sel.'"></span>
+              </span>
+            </span>
+            <span class="bar"><span :style="'width:' + Math.round(100 * c.usable / c.total) + '%;background:' + c.color"></span></span>
+            <span class="small muted" x-text="c.usable.toLocaleString('en-US') + ' of ' + c.total.toLocaleString('en-US') + ' usable · ' + c.sources"></span>
+          </button>
+        </template>
+      </nav>
+
+      <!-- tree -->
+      <section class="card bw-tree" aria-label="Tree">
+        <div class="bw-tree-head">
+          <div class="small muted">Knowledge › <b style="color: var(--text-strong);" x-text="cur ? cur.name : ''"></b></div>
+          <div class="row" style="gap: 6px;"><button class="btn sm" @click="expandAll()">Show hierarchy</button><button class="btn sm" @click="open = {}">Hide hierarchy</button></div>
+        </div>
+        <div role="tree" :aria-label="cur ? cur.name : ''" class="bw-rows">
+          <template x-for="r in rows" :key="r.key">
+            <div>
+              <template x-if="r.kind === 'node'">
+                <button type="button" role="treeitem" :aria-expanded="r.open" class="bw-node" :class="'d' + r.depth" @click="toggle(r.key)">
+                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" :style="'transform:rotate(' + (r.open ? 90 : 0) + 'deg)'"><path d="M9 6l6 6-6 6"/></svg>
+                  <span class="grow" x-text="r.label"></span>
+                  <span class="tag-ai" x-show="r.nAi" x-text="r.nAi + ' prop.'"></span>
+                  <span class="tag-data" x-show="r.nData" x-text="r.nData + ' data'"></span>
+                  <span class="tag-sel" x-show="r.nSel" x-text="r.nSel + ' sel.'"></span>
+                  <span class="count" x-text="r.count.toLocaleString('en-US')"></span>
+                </button>
+              </template>
+              <template x-if="r.kind === 'item'">
+                <label role="treeitem" class="bw-item" :class="'i' + r.depth + ' ' + (r.ai ? 'ai ' : '') + (r.data ? 'data ' : '') + (r.on ? 'on' : '')" :title="r.reason || ''">
+                  <input type="checkbox" :checked="r.on" @change="tick(r.id)">
+                  <span class="grow"><span x-text="r.label"></span>
+                    <span class="small muted bw-reason" x-show="r.reason" x-text="r.reason"></span></span>
+                  <span class="tag-ai" x-show="r.ai">proposed</span>
+                  <span class="tag-data" x-show="r.data">data-driven</span>
+                  <span class="small muted" style="min-width: 76px; text-align: right;" x-text="r.n + ' / ' + r.N + ' genes'"></span>
+                </label>
+              </template>
+              <template x-if="r.kind === 'more'">
+                <button type="button" class="bw-more" :class="'i' + r.depth" @click="more = { ...more, [r.group]: true }" x-text="r.label"></button>
+              </template>
+            </div>
+          </template>
+          <p class="muted" style="margin: 16px;" x-show="tree.length && !rows.length" x-text="emptyText()"></p>
+          <p class="muted" style="margin: 16px;" x-show="!tree.length">Loading the knowledge…</p>
+        </div>
+      </section>
+
+      <!-- review + run -->
+      <aside class="card stack bw-tray" aria-label="Analysis set">
+        <div class="row" style="justify-content: space-between;"><h3 style="margin: 0;">Analysis set</h3>
+          <span class="small muted" x-text="sel.length + ' items'"></span></div>
+        <div class="bw-review" x-show="plan.length || sugg.length">
+          <div x-show="plan.length"><span class="tag-ai">Model-proposed</span> <b x-text="plan.length"></b>:
+            kept <b x-text="kept()"></b>, removed <b x-text="plan.length - kept()"></b></div>
+          <div x-show="sugg.length"><span class="tag-data">Data-driven</span> <b x-text="sugg.length"></b>: taken <b x-text="taken()"></b></div>
+          <div><span class="tag-sel">Manual</span> added <b x-text="mine()"></b></div>
+        </div>
+        <div class="bw-chips">
+          <template x-for="r in selRows" :key="r.key">
+            <div :class="r.head ? 'bw-selhead' : 'bw-selitem'">
+                <div class="bw-selhead-in" x-show="r.head">
+                  <button type="button" class="bw-selname" @click="cat = r.c.id; q = ''" :title="'Open ' + r.c.name">
+                    <span class="dot" :style="'background:' + r.c.color"></span><span x-text="r.c.name"></span>
+                    <span class="muted" x-text="'(' + (r.n || 0) + ')'"></span></button>
+                  <button type="button" class="bw-selclear small" @click="sel = sel.filter(i => (where[i] || '_none') !== r.c.id)" :aria-label="'Remove all ' + r.c.name">Exclude category</button>
+                </div>
+                <span class="chip-x" x-show="!r.head" :class="planSet[r.id] ? 'ai' : (suggSet[r.id] ? 'data' : '')"><span class="clip" x-text="label(r.id)"></span>
+                  <button type="button" :aria-label="'Remove ' + label(r.id)" @click="tick(r.id)">×</button></span>
+            </div>
+          </template>
+        </div>
+        <details class="small"><summary>Settings</summary>
+          <div class="stack" style="margin-top: 8px;">
+            <label class="field">Random gene sets<input type="number" min="0" max="5000" step="100" x-model.number="nNull"></label>
+            <label class="field">Minimum genes in the dataset per item<input type="number" min="1" max="100" x-model.number="minPresent"></label>
+            <label class="field">Ligand–receptor: min. % of cells<input type="number" min="0" max="100" x-model.number="minPct"></label>
+            <label class="field">Comparison<select x-model="mode"><option value="ovr">each label vs the rest</option><option value="ab">label A vs label B</option></select></label>
+            <div class="row" x-show="mode === 'ab'"><select x-model="ca"><template x-for="l in labels"><option :value="l" x-text="l"></option></template></select>
+              <span>vs</span><select x-model="cb"><template x-for="l in labels"><option :value="l" x-text="l"></option></template></select></div>
+          </div>
+        </details>
+        <button class="btn primary" style="height: 46px;" @click="score()" :disabled="!sel.length || !!job" x-text="'Run analysis (' + sel.length + ' terms)'"></button>
+        <button class="btn" @click="sel = []" :disabled="!sel.length">Reset selection</button>
+        {{ jobbar() }}
+      </aside>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+function browse() {
+  return {
+    err: null, job: null, st: null, ready: false, tree: [], cat: "pathway", open: {}, more: {}, q: "", only: true, view: "all",
+    plan: [], sugg: [], sel: [], discovered: false, planSet: {}, suggSet: {}, reasons: {}, labels: [], goal: "", terms: {}, where: {},
+    nNull: 1000, minPresent: 5, minPct: 10, mode: "ovr", ca: "", cb: "",
+    async init() {
+      try {
+        this.st = await KG.api("/api/state"); this.ready = true;
+        if (!this.st.label_col) return;
+        this.labels = this.st.label_names || []; this.ca = this.labels[0] || ""; this.cb = this.labels[1] || "";
+        await this.load(true);
+      } catch (e) { this.err = e.message; this.ready = true; }
+    },
+    async load(first) {
+      const r = await KG.api("/api/knowledge/tree");
+      this.plan = r.plan; this.sugg = r.suggestions; this.reasons = { ...(r.suggestion_reasons || {}), ...(r.plan_reasons || {}) }; this.goal = r.goal || "";
+      this.planSet = Object.fromEntries(r.plan.map(i => [i, 1])); this.suggSet = Object.fromEntries(r.suggestions.map(i => [i, 1]));
+      const terms = {}, where = {};
+      r.tree.forEach(c => {
+        c.sources = c.src.map(x => x.s).join(" · "); c.nAi = 0; c.nData = 0;
+        c.src.forEach((s, si) => { s.nAi = 0; s.nData = 0; s.groups.forEach((g, gi) => { g.nAi = 0; g.nData = 0;
+          g.i.forEach(it => { terms[it[3]] = it[0]; where[it[3]] = c.id;
+            if (this.planSet[it[3]]) { g.nAi++; s.nAi++; c.nAi++; if (first) { const h = g.g.split(" › ")[0];
+              this.open[c.id + ":" + si] = true; this.open[c.id + ":" + si + ":" + gi] = true; this.open[c.id + ":" + si + ":h:" + h] = true; } }
+            if (this.suggSet[it[3]]) { g.nData++; s.nData++; c.nData++; } }); }); });
+      });
+      this.terms = terms; this.where = where; this.tree = r.tree;
+      // what is ticked: the selection so far, plus the assistant's open proposal
+      // on a reload after the data-driven search, the user's unsaved ticks and unticks stay as they were
+      if (first) { const s = new Set(r.selection); r.plan.forEach(i => s.add(i)); this.sel = [...s]; }
+      if (first) { const c = r.tree.find(c => c.nAi) || r.tree.find(c => c.nData); if (c) this.cat = c.id; }
+    },
+    get cur() { return this.tree.find(c => c.id === this.cat); },
+    get selSet() { return Object.fromEntries(this.sel.map(i => [i, 1])); },
+    get selGroups() {
+      const by = {}; [...new Set(this.sel)].forEach(i => { const k = this.where[i] || "_none"; (by[k] = by[k] || []).push(i); });
+      const out = this.tree.filter(c => by[c.id]).map(c => ({ c, ids: by[c.id] }));
+      if (by._none) out.push({ c: { id: "_none", name: "Not in the tree", color: "#999" }, ids: by._none });
+      return out;
+    },
+    get selRows() {
+      const rows = [];
+      this.selGroups.forEach(g => { rows.push({ key: "h:" + g.c.id, head: true, c: g.c, n: g.ids.length, id: "" });
+        g.ids.forEach(id => rows.push({ key: "i:" + id, head: false, id, c: g.c })); });
+      return rows;
+    },
+    nSelIn(c) { return this.sel.filter(i => this.where[i] === c.id).length; },
+    label(id) { return this.terms[id] || id; },
+    usableIt(it) { return this.cat === "lr" ? it[1] > 0 : it[1] >= this.minPresent; },
+    keep(it) {
+      const q = this.q.trim().toLowerCase(), S = this.selSet;
+      if (this.only && !this.usableIt(it) && !this.planSet[it[3]] && !S[it[3]]) return false;
+      if (this.view === "ai" && !this.planSet[it[3]]) return false;
+      if (this.view === "data" && !this.suggSet[it[3]]) return false;
+      if (this.view === "sel" && !S[it[3]]) return false;
+      return !(q.length >= 2) || it[0].toLowerCase().includes(q);
+    },
+    get rows() {
+      const c = this.cur; if (!c) return [];
+      const S = this.selSet, forced = this.q.trim().length >= 2 || this.view !== "all", out = [];
+      c.src.forEach((s, si) => {
+        const gs = s.groups.map((g, gi) => ({ g, gi, its: g.i.filter(it => this.keep(it)) })).filter(x => x.its.length);
+        if (!gs.length) return;
+        const k0 = c.id + ":" + si, o0 = forced || !!this.open[k0];
+        const all = gs.flatMap(x => x.its);
+        out.push({ kind: "node", key: k0, depth: 0, label: s.s, open: o0, count: all.length, nAi: s.nAi, nData: s.nData, nSel: all.filter(it => S[it[3]]).length });
+        if (!o0) return;
+        // a group named "Level 1 › Level 2" becomes two levels of the tree
+        const buckets = [];
+        gs.forEach(x => { const i = x.g.g.indexOf(" › "); const head = i < 0 ? x.g.g : x.g.g.slice(0, i), tail = i < 0 ? "" : x.g.g.slice(i + 3);
+          let b = buckets.find(b => b.head === head); if (!b) { b = { head, parts: [] }; buckets.push(b); } b.parts.push({ ...x, tail }); });
+        const itemsOf = (its, k1, depth, label) => {
+          const rank = it => (this.planSet[it[3]] ? 0 : this.suggSet[it[3]] ? 1 : S[it[3]] ? 2 : 3);
+          its = its.slice().sort((a, b) => rank(a) - rank(b));          // the assistant's, the data's and ticked first
+          const lim = this.more[k1] ? its.length : 60;
+          its.slice(0, lim).forEach(it => out.push({ kind: "item", key: it[3], id: it[3], label: it[0], n: it[1], N: it[2], depth,
+            on: !!S[it[3]], ai: !!this.planSet[it[3]], data: !!this.suggSet[it[3]], reason: this.reasons[it[3]] || "" }));
+          if (its.length > lim) out.push({ kind: "more", key: k1 + ":more", group: k1, depth, label: "Show all " + its.length.toLocaleString("en-US") + " in “" + label + "”" });
+        };
+        buckets.forEach(bk => {
+          const flat = bk.parts.length === 1 && !bk.parts[0].tail;
+          const all = bk.parts.flatMap(x => x.its);
+          const sum = (f) => bk.parts.reduce((a, x) => a + x.g[f], 0);
+          const k1 = flat ? k0 + ":" + bk.parts[0].gi : k0 + ":h:" + bk.head, o1 = forced || !!this.open[k1];
+          out.push({ kind: "node", key: k1, depth: 1, label: bk.head, open: o1, count: all.length, nAi: sum("nAi"), nData: sum("nData"), nSel: all.filter(it => S[it[3]]).length });
+          if (!o1) return;
+          if (flat) { itemsOf(bk.parts[0].its, k1, 2, bk.head); return; }
+          bk.parts.forEach(({ g, gi, its, tail }) => {
+            const k2 = k0 + ":" + gi, o2 = forced || !!this.open[k2];
+            out.push({ kind: "node", key: k2, depth: 2, label: tail || "directly under " + bk.head, open: o2, count: its.length, nAi: g.nAi, nData: g.nData, nSel: its.filter(it => S[it[3]]).length });
+            if (o2) itemsOf(its, k2, 3, tail || bk.head);
+          });
+        });
+      });
+      return out;
+    },
+    emptyText() { return this.view === "ai" ? "No model-proposed item in this kind." : this.view === "data" ? "No data-driven item in this kind."
+      : this.view === "sel" ? "No selected item in this kind." : "No item matches “" + this.q + "” here."; },
+    toggle(k) { this.open = { ...this.open, [k]: !this.open[k] }; },
+    expandAll() { const c = this.cur, o = { ...this.open }; c.src.forEach((s, si) => { o[c.id + ":" + si] = true; s.groups.forEach((g, gi) => { o[c.id + ":" + si + ":" + gi] = true; o[c.id + ":" + si + ":h:" + g.g.split(" › ")[0]] = true; }); }); this.open = o; },
+    tick(id) { this.sel = this.sel.includes(id) ? this.sel.filter(x => x !== id) : this.sel.concat([id]); },
+    kept() { return this.plan.filter(i => this.selSet[i]).length; },
+    taken() { return this.sugg.filter(i => this.selSet[i]).length; },
+    mine() { return this.sel.filter(i => !this.planSet[i] && !this.suggSet[i]).length; },
+    async discover() {
+      this.err = null;
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      try { await KG.runJob("/api/agent/discover", { min_present: this.minPresent, n_null: this.nNull || 1000 }, this);
+            await this.load(false); this.discovered = true;
+            if (this.sugg.length) { this.view = "data"; const c = this.tree.find(c => c.id === this.cat && c.nData) || this.tree.find(c => c.nData); if (c) this.cat = c.id; }
+            window.scrollTo({ top: 0, behavior: "smooth" }); }
+      catch (e) { this.err = e.message; }
+    },
+    async score() {
+      this.err = null;
+      try {
+        await KG.api("/api/browse/review", { method: "POST", body: { item_ids: this.sel } });
+        await KG.runJob("/api/run", { n_null: this.nNull, contrast: this.mode === "ab" ? [this.ca, this.cb] : null,
+                                     min_present: this.minPresent, min_pct: this.minPct / 100 }, this);
+        window.location.href = "/results";
+      } catch (e) { this.err = e.message; }
+    },
+  };
+}
+</script>
+{% endblock %}
